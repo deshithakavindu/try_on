@@ -1,39 +1,65 @@
-import cv2
-import numpy as np
-from fastapi import FastAPI, File, UploadFile
-from fastapi.responses import StreamingResponse
 import io
+import os
+import tempfile
+from PIL import Image
+from fastapi import FastAPI, File, UploadFile
+from fastapi.responses import StreamingResponse, JSONResponse
+from gradio_client import Client, handle_file
 
 app = FastAPI()
 
 @app.post("/tryon/")
 async def try_on(body: UploadFile = File(...), shirt: UploadFile = File(...)):
-    # Read body image
     body_bytes = await body.read()
-    body_np = np.frombuffer(body_bytes, np.uint8)
-    body_img = cv2.imdecode(body_np, cv2.IMREAD_COLOR)
-
-    # Read shirt image
     shirt_bytes = await shirt.read()
-    shirt_np = np.frombuffer(shirt_bytes, np.uint8)
-    shirt_img = cv2.imdecode(shirt_np, cv2.IMREAD_UNCHANGED)
 
-    # Determine where to place shirt
-    x_offset, y_offset = 50, 50  # top-left corner
-    shirt_h, shirt_w = shirt_img.shape[:2]
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as body_f:
+        body_f.write(body_bytes)
+        body_path = body_f.name
 
-    # Make sure overlay area is inside body image
-    body_h, body_w = body_img.shape[:2]
-    if y_offset + shirt_h > body_h:
-        shirt_h = body_h - y_offset
-        shirt_img = cv2.resize(shirt_img, (shirt_w, shirt_h))
-    if x_offset + shirt_w > body_w:
-        shirt_w = body_w - x_offset
-        shirt_img = cv2.resize(shirt_img, (shirt_w, shirt_h))
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as shirt_f:
+        shirt_f.write(shirt_bytes)
+        shirt_path = shirt_f.name
 
-    # Overlay shirt
-    body_img[y_offset:y_offset+shirt_h, x_offset:x_offset+shirt_w] = shirt_img
+    try:
+        print("⏳ Connecting to Hugging Face IDM-VTON...")
+        client = Client("yisol/IDM-VTON")
 
-    # Convert to bytes and return
-    _, buffer = cv2.imencode(".jpg", body_img)
-    return StreamingResponse(io.BytesIO(buffer.tobytes()), media_type="image/jpeg")
+        print("⏳ Sending images to model...")
+
+        # ✅ Use positional args to avoid dict= conflict with Python built-in
+        result = client.predict(
+            {
+                "background": handle_file(body_path),  # ✅ handle_file for body too
+                "layers":     [],
+                "composite":  None
+            },
+            handle_file(shirt_path),    # garm_img
+            "upper body shirt",         # garment_des
+            True,                       # is_checked
+            True,                       # is_checked_crop
+            20,                         # denoise_steps (lower = faster)
+            42,                         # seed
+            api_name="/tryon"
+        )
+
+        print(f"✅ Success! Output: {result[0]}")
+
+        output_path = result[0]
+        result_img  = Image.open(output_path)
+
+        buf = io.BytesIO()
+        result_img.save(buf, format="JPEG")
+        buf.seek(0)
+        return StreamingResponse(buf, media_type="image/jpeg")
+
+    except Exception as e:
+        print(f"❌ Error: {e}")
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+    finally:
+        try:
+            os.unlink(body_path)
+            os.unlink(shirt_path)
+        except:
+            pass
